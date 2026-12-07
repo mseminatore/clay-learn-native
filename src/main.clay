@@ -1,0 +1,21 @@
+// learn-native -- a C kernel for the learn brick's distance work: k-nearest-
+// neighbour search and the k-NN imputer's distances.
+//
+// Usage: add it next to learn, and import it; learn uses it by itself.
+//   import("learn")
+//   import("learn-native")
+//   Learn native              // true: k-NN and the imputer run their searches in C
+//
+// The results are exactly those of learn's Clay code (the C does each step
+// as Clay does, in Clay's 32-bit floats), only faster, so a program gives the
+// same answers with or without this brick.
+//
+// LearnNative matrix(rows) holds an Array of rows in C (a LearnNativeMatrix,
+// from native/learn_native.c):
+//   m = LearnNative matrix([[1, 2], [3, 4]])
+//   m nearest([0, 0], 1, 0)        // [[0], [2.236068]]: indices and distances
+//   m distancesTo([1, nil])        // nan-euclidean distances, nil with nothing shared
+
+LearnNative = Object clone {
+    matrix(rows) { LearnNativeMatrix create(rows) }
+}

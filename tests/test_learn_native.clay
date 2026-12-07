@@ -1,0 +1,153 @@
+// Tests for the learn-native brick. Run them from the brick's directory:
+//   clay tests/test_learn_native.clay
+// The first run builds the C plugin (into build/, which is not committed).
+//
+// The kernel must give exactly what learn's Clay code gives, so these tests
+// compare it with a Clay version of the same steps (Ref, below: a copy of
+// learn's LearnKnn _nearest and LearnKnnImputer distances), on rows of
+// Integers, Floats and both, and expect equality, not closeness.
+import("learn-native")
+import("stdlib/test")
+
+// The Clay steps, as learn does them
+Ref = Object clone {
+    nearest(xs, row, k, manhattan) {
+        bestD = []
+        bestI = []
+        n = xs size
+        d = row size
+        limit = nil
+        i = 0
+        { i < n } whileTrue {
+            r = xs at(i)
+            s = 0.0
+            j = 0
+            { (j < d) && ((limit == nil) || (s < limit)) } whileTrue {
+                t = (r at(j)) - (row at(j))
+                s = s + (manhattan ifTrue { t abs } ifFalse { t * t })
+                j = j + 1
+            }
+            ((bestD size < k) || (s < bestD last)) ifTrue {
+                (bestD size == k) ifTrue {
+                    bestD pop
+                    bestI pop
+                }
+                p = bestD size
+                bestD append(s)
+                bestI append(i)
+                { (p > 0) && (bestD at(p - 1) > s) } whileTrue {
+                    bestD setAt(p, bestD at(p - 1))
+                    bestI setAt(p, bestI at(p - 1))
+                    p = p - 1
+                }
+                bestD setAt(p, s)
+                bestI setAt(p, i)
+                (bestD size == k) ifTrue { limit = bestD last }
+            }
+            i = i + 1
+        }
+        manhattan ifFalse { bestD = bestD map { |v| Math sqrt(v) } }
+        [bestI, bestD]
+    }
+
+    distancesTo(xs, z) {
+        d = z size
+        xs map { |t|
+            s = 0.0
+            shared = 0
+            j = 0
+            { j < d } whileTrue {
+                a = z at(j)
+                b = t at(j)
+                ((a != nil) && (b != nil)) ifTrue {
+                    s = s + (a - b) * (a - b)
+                    shared = shared + 1
+                }
+                j = j + 1
+            }
+            (shared == 0) ifTrue { nil } ifFalse { Math sqrt(s * d / shared) }
+        }
+    }
+}
+
+// a small seeded generator (Park-Miller), so the data repeat
+Gen = Object clone {
+    state = 7
+    next() {
+        state = (state * 48271) % 2147483647
+        state
+    }
+    float() { (self next - 1) toFloat / 2147483646 }
+    below(n) { (self next - 1) % n }
+    // a value: an Integer, a Float, or (with holes) sometimes nil
+    value(kind, holes) {
+        ((holes > 0) && (self float < holes)) ifTrue { return nil }
+        (kind == "int") ifTrue { return self below(40) - 20 }
+        (kind == "float") ifTrue { return self float * 20 - 10 }
+        ((self below(2)) == 0) ifTrue { self below(40) - 20 } ifFalse { self float * 20 - 10 }
+    }
+    rows(n, d, kind, holes) { (1..n) map { |i| (1..d) map { |j| self value(kind, holes) } } }
+}
+
+Test describe("nearest") {
+    ["int", "float", "mixed"] each { |kind|
+        Test it("matches the Clay steps on " + kind + " rows, both metrics") {
+            xs = Gen rows(120, 5, kind, 0)
+            m = LearnNative matrix(xs)
+            Test assertEqual(m rows, 120)
+            Test assertEqual(m cols, 5)
+            10 times { |q|
+                row = (Gen rows(1, 5, kind, 0)) at(0)
+                [1, 3, 7, 120] each { |k|
+                    Test assertEqual(m nearest(row, k, 0), Ref nearest(xs, row, k, false))
+                    Test assertEqual(m nearest(row, k, 1), Ref nearest(xs, row, k, true))
+                }
+            }
+        }
+    }
+    Test it("puts the earlier row first on equal distances") {
+        m = LearnNative matrix([[1, 1], [0, 0], [1, 1], [2, 2]])
+        Test assertEqual((m nearest([1, 1], 2, 0)) at(0), [0, 2])
+        Test assertEqual((m nearest([0, 0], 4, 0)) at(0), [1, 0, 2, 3])
+    }
+    Test it("gives the square root for euclidean, the plain sum for manhattan") {
+        m = LearnNative matrix([[3, 4]])
+        Test assertEqual(m nearest([0, 0], 1, 0), [[0], [5]])
+        Test assertEqual(m nearest([0, 0], 1, 1), [[0], [7]])
+    }
+}
+
+Test describe("distancesTo") {
+    ["int", "float", "mixed"] each { |kind|
+        Test it("matches the Clay steps on " + kind + " rows with nils") {
+            xs = Gen rows(80, 6, kind, 0.2)
+            m = LearnNative matrix(xs)
+            10 times { |q|
+                z = (Gen rows(1, 6, kind, 0.3)) at(0)
+                Test assertEqual(m distancesTo(z), Ref distancesTo(xs, z))
+            }
+        }
+    }
+    Test it("gives nil for a row sharing no column") {
+        m = LearnNative matrix([[1, nil], [nil, 2]])
+        // one of the two columns shared: scaled up, sqrt(3 * 3 * 2 / 1)
+        Test assertEqual(m distancesTo([nil, 5]), [nil, 4.2426405])
+    }
+}
+
+Test describe("bad input") {
+    Test it("explains it") {
+        Test assertRaises({ LearnNative matrix([]) }, "ArgumentError")
+        Test assertRaises({ LearnNative matrix([[1, 2], [3]]) }, "ArgumentError")
+        Test assertRaises({ LearnNative matrix([[1, "x"]]) }, "ArgumentError")
+        m = LearnNative matrix([[1, 2], [3, 4]])
+        Test assertRaises({ m nearest([1], 1, 0) }, "ArgumentError")
+        Test assertRaises({ m nearest([1, nil], 1, 0) }, "ArgumentError")
+        Test assertRaises({ m nearest([1, 2], 3, 0) }, "ArgumentError")
+        Test assertRaises({ m nearest([1, 2], 0, 0) }, "ArgumentError")
+        Test assertRaises({ m distancesTo([1, 2, 3]) }, "ArgumentError")
+        Test assertRaises({ LearnNativeMatrix nearest([1, 2], 1, 0) }, "RuntimeError")
+    }
+}
+
+Test run
