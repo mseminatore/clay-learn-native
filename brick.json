@@ -1,8 +1,8 @@
 {
   "name": "learn-native",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "clay": ">=0.3.18",
-  "description": "A C kernel for the learn brick: k-nearest-neighbour search and k-NN imputer distances, with the same results as learn's own Clay code",
+  "description": "A C kernel for the learn brick: k-nearest-neighbour search, k-NN imputer distances and logistic regression fitting, with the same results as learn's own Clay code",
   "main": "src/main.clay",
   "deps": {},
   "native": {

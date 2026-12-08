@@ -4,8 +4,9 @@
 //
 // The kernel must give exactly what learn's Clay code gives, so these tests
 // compare it with a Clay version of the same steps (Ref, below: a copy of
-// learn's LearnKnn _nearest and LearnKnnImputer distances), on rows of
-// Integers, Floats and both, and expect equality, not closeness.
+// learn's LearnKnn _nearest, LearnKnnImputer distances, and LearnLogistic's
+// sums and loss), on rows of Integers, Floats and both, and expect
+// equality, not closeness.
 import("learn-native")
 import("stdlib/test")
 
@@ -67,6 +68,98 @@ Ref = Object clone {
             }
             (shared == 0) ifTrue { nil } ifFalse { Math sqrt(s * d / shared) }
         }
+    }
+}
+
+// learn's LearnLogistic sums and loss (_sumsBinary, _sumsSoftmax, _objective
+// before / n), on rows xa that end in 1
+LogRef = Object clone {
+    log1p(x) {
+        (x < 0.001) ifTrue { return x * (1.0 - x * (0.5 - x / 3.0)) }
+        Math log(1.0 + x)
+    }
+    sigmoid(z) {
+        (z >= 0) ifTrue { return 1.0 / (1.0 + Math exp(-z)) }
+        e = Math exp(z)
+        e / (1.0 + e)
+    }
+    scores(theta, r, outs, w) {
+        (0..(outs - 1)) map { |o|
+            z = 0.0
+            j = 0
+            { j < w } whileTrue {
+                z = z + (theta at(o * w + j)) * (r at(j))
+                j = j + 1
+            }
+            z
+        }
+    }
+    softmax(z) {
+        m = z reduce(z at(0)) { |a, v| (v > a) ifTrue { v } ifFalse { a } }
+        e = z map { |v| Math exp(v - m) }
+        total = e reduce(0.0) { |a, v| a + v }
+        e map { |v| v / total }
+    }
+    loss(xa, theta, y, s, outs) {
+        w = (xa at(0)) size
+        loss = 0.0
+        xa size times { |i|
+            z = self scores(theta, xa at(i), outs, w)
+            (outs == 1) ifTrue {
+                zz = z at(0)
+                l = self log1p(Math exp(-(zz abs))) + ((zz > 0) ifTrue { zz } ifFalse { 0.0 })
+                (y at(i) == 1) ifTrue { l = l - zz }
+                loss = loss + (s at(i)) * l
+            } ifFalse {
+                top = 0
+                (1..(outs - 1)) each { |q| (z at(q) > z at(top)) ifTrue { top = q } }
+                m = z at(top)
+                rest = 0.0
+                outs times { |q| (q != top) ifTrue { rest = rest + Math exp(z at(q) - m) } }
+                loss = loss + (s at(i)) * (m + self log1p(rest) - z at(y at(i)))
+            }
+        }
+        loss
+    }
+    sums(xa, theta, y, s, outs) {
+        w = (xa at(0)) size
+        np = outs * w
+        g = (0..(np - 1)) map { |j| 0.0 }
+        h = (0..(np - 1)) map { |j| (0..(np - 1)) map { |q| 0.0 } }
+        xa size times { |i|
+            r = xa at(i)
+            si = s at(i)
+            (outs == 1) ifTrue {
+                p = self sigmoid((self scores(theta, r, 1, w)) at(0))
+                res = si * (p - y at(i))
+                c = si * p * (1.0 - p)
+                w times { |j|
+                    rj = r at(j)
+                    g setAt(j, g at(j) + res * rj)
+                    row = h at(j)
+                    cj = c * rj
+                    (j..(w - 1)) each { |q| row setAt(q, row at(q) + cj * (r at(q))) }
+                }
+            } ifFalse {
+                p = self softmax(self scores(theta, r, outs, w))
+                outs times { |a|
+                    pa = p at(a)
+                    res = si * (pa - ((y at(i) == a) ifTrue { 1 } ifFalse { 0 }))
+                    w times { |j| g setAt(a * w + j, g at(a * w + j) + res * (r at(j))) }
+                    (a..(outs - 1)) each { |b|
+                        c = si * pa * (((a == b) ifTrue { 1.0 } ifFalse { 0.0 }) - p at(b))
+                        w times { |j|
+                            row = h at(a * w + j)
+                            cj = c * (r at(j))
+                            (((a == b) ifTrue { j } ifFalse { 0 })..(w - 1)) each { |q|
+                                row setAt(b * w + q, row at(b * w + q) + cj * (r at(q)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        [g, h]
     }
 }
 
@@ -132,6 +225,44 @@ Test describe("distancesTo") {
         m = LearnNative matrix([[1, nil], [nil, 2]])
         // one of the two columns shared: scaled up, sqrt(3 * 3 * 2 / 1)
         Test assertEqual(m distancesTo([nil, 5]), [nil, 4.2426405])
+    }
+}
+
+Test describe("logistic regression") {
+    // rows as learn makes them: values, then a 1 for the intercept
+    rowsOf = { |n, d, kind| (Gen rows(n, d, kind, 0)) map { |r| (r map { |v| v / 10.0 }) + [1] } }
+    thetaOf = { |np, size| (1..np) map { |j| (Gen float * 2 - 1) * size } }
+    [1, 3] each { |outs|
+        ["int", "float", "mixed"] each { |kind|
+            Test it("matches learn's sums and loss on " + kind + " rows, ${outs} output(s)") {
+                xa = rowsOf(60, 4, kind)
+                m = LearnNative matrix(xa)
+                classes = (outs == 1) ifTrue { 2 } ifFalse { outs }
+                y = xa map { |r| Gen below(classes) }
+                s = xa map { |r| (Gen below(2) == 0) ifTrue { 1.0 } ifFalse { Gen float * 2 } }
+                // small, moderate and large weights: probabilities near 0.5,
+                // spread out, and near 0 and 1 (where log1p's series is used)
+                [0.0, 0.3, 3.0] each { |size|
+                    theta = thetaOf(outs * 5, size)
+                    Test assertEqual(m logisticLoss(theta, y, s, outs), LogRef loss(xa, theta, y, s, outs))
+                    Test assertEqual(m logisticSums(theta, y, s, outs), LogRef sums(xa, theta, y, s, outs))
+                }
+            }
+        }
+    }
+    Test it("gives log 2 a row, and the textbook gradient and Hessian, at zero") {
+        m = LearnNative matrix([[0.5, 1], [-0.5, 1]])
+        Test assertEqual(m logisticLoss([0.0, 0.0], [1, 0], [1.0, 1.0], 1), 1.3862944)
+        Test assertEqual(m logisticSums([0.0, 0.0], [1, 0], [1.0, 1.0], 1), [[-0.5, 0], [[0.125, 0], [0, 0.5]]])
+    }
+    Test it("explains bad input") {
+        m = LearnNative matrix([[0.5, 1], [-0.5, 1]])
+        Test assertRaises({ m logisticLoss([0.0], [1, 0], [1.0, 1.0], 1) }, "ArgumentError")
+        Test assertRaises({ m logisticLoss([0.0, 0.0], [1], [1.0, 1.0], 1) }, "ArgumentError")
+        Test assertRaises({ m logisticLoss([0.0, 0.0], [1, 2], [1.0, 1.0], 1) }, "ArgumentError")
+        Test assertRaises({ m logisticLoss([0.0, 0.0], [1, 0], [1.0, "x"], 1) }, "ArgumentError")
+        Test assertRaises({ m logisticSums([0.0, 0.0], [1, 0], [1.0, 1.0], 0) }, "ArgumentError")
+        Test assertRaises({ m logisticSums([0.0, 0.0, 0.0, 0.0], [1, 3], [1.0, 1.0], 2) }, "ArgumentError")
     }
 }
 

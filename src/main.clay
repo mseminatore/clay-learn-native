@@ -1,10 +1,11 @@
-// learn-native -- a C kernel for the learn brick's distance work: k-nearest-
-// neighbour search and the k-NN imputer's distances.
+// learn-native -- a C kernel for the learn brick's heavy loops: k-nearest-
+// neighbour search, the k-NN imputer's distances, and logistic regression's
+// sums over the rows.
 //
 // Usage: add it next to learn, and import it; learn uses it by itself.
 //   import("learn")
 //   import("learn-native")
-//   Learn native              // true: k-NN and the imputer run their searches in C
+//   Learn native              // true: the kernel is in use
 //
 // The results are exactly those of learn's Clay code (the C does each step
 // as Clay does, in Clay's 32-bit floats), only faster, so a program gives the
@@ -15,6 +16,7 @@
 //   m = LearnNative matrix([[1, 2], [3, 4]])
 //   m nearest([0, 0], 1, 0)        // [[0], [2.236068]]: indices and distances
 //   m distancesTo([1, nil])        // nan-euclidean distances, nil with nothing shared
+//   m logisticSums(theta, y, s, 1) // [gradient, Hessian] of the weighted log loss
 
 LearnNative = Object clone {
     matrix(rows) { LearnNativeMatrix create(rows) }

@@ -1,5 +1,6 @@
 /* learn_native.c -- the C kernel of the learn-native brick: the distance work
- * of the learn brick's k-nearest neighbours and k-NN imputer.
+ * of the learn brick's k-nearest neighbours and k-NN imputer, and the sums
+ * over the rows of its logistic regression.
  *
  * It registers one prototype, LearnNativeMatrix: a table of rows held in C,
  * made from an Array of rows once (at fit) and searched many times.
@@ -7,12 +8,16 @@
  *   m = LearnNativeMatrix create(rows)       rows of Integers, Floats and nils
  *   m nearest(row, k, manhattan)             [indices, distances] of the k nearest
  *   m distancesTo(row)                       each row's nan-euclidean distance, or nil
+ *   m logisticLoss(theta, y, s, outs)        the weighted log loss, summed over the rows
+ *   m logisticSums(theta, y, s, outs)        [gradient, Hessian (upper triangle)] of it
  *
  * The results are exactly what learn's Clay code computes, so a program gives
  * the same answers with this brick and without it. That means doing each step
  * as Clay does: an Integer minus an Integer is an exact integer, and its
  * square exact, before either meets a Float; arithmetic with a Float is done
- * in 32-bit floats; sqrt is sqrtf, as Math sqrt is. (brick.json compiles with
+ * in 32-bit floats; sqrt is sqrtf, as Math sqrt is, exp is expf, as Math exp
+ * is, and log is the double log rounded to a float, as Math log is; sums run
+ * in learn's order. (brick.json compiles with
  * -ffp-contract=off on macOS and Linux: a fused multiply-add would round
  * differently. MSVC's default /fp:precise doesn't fuse.)
  *
@@ -261,12 +266,222 @@ static ClayPluginValue matrix_distances_to(ClayPluginObject self, int argc, Clay
     return out;
 }
 
+/* ---- logistic regression: learn's LearnLogistic sums, step for step ----
+ *
+ * The matrix holds the rows as LearnLogistic fit makes them (each column
+ * standardized, then a 1 for the intercept), so a row has w = cols values
+ * and theta has outs * w: output o's weights are theta[o*w .. o*w + w - 1],
+ * its intercept last. y holds each row's class index (for one output, 0 or
+ * 1), s each row's weight. Everything is Clay's arithmetic: 32-bit floats,
+ * expf as Math exp, log in double then rounded as Math log, and every sum
+ * from 0 in learn's order. */
+
+/* learn's LearnLogistic _log1p: log(1 + x), keeping a small x's digits */
+static float log1p_clay(float x) {
+    if (x < 0.001f) return x * (1.0f - x * (0.5f - x / 3.0f));
+    return (float)log((double)(1.0f + x));
+}
+
+/* learn's _sigmoid */
+static float sigmoid_clay(float z) {
+    if (z >= 0.0f) return 1.0f / (1.0f + expf(-z));
+    float e = expf(z);
+    return e / (1.0f + e);
+}
+
+/* theta, y and s, checked and copied, for m's rows */
+typedef struct {
+    size_t outs, w, np;
+    float *theta, *s;
+    int64_t *y;
+} Logit;
+
+static void logit_free(Logit *L) {
+    free(L->theta); free(L->s); free(L->y);
+}
+
+/* Reads (theta, y, s, outs); raises (before allocating) unless they fit m */
+static int logit_args(Matrix *m, int argc, ClayPluginValue *argv, const char *who, Logit *L) {
+    if (argc < 4 || !api->is_int(argv[3]) || api->to_int(argv[3]) < 1) {
+        api->raise(who, "ArgumentError");
+        return 0;
+    }
+    size_t outs = (size_t)api->to_int(argv[3]);
+    size_t w = m->cols, n = m->rows;
+    Cell c;
+    if (!api->is_array(argv[0]) || api->array_size(argv[0]) != outs * w) api->raise(who, "ArgumentError");
+    for (size_t j = 0; j < outs * w; j++)
+        if (!to_cell(api->array_get(argv[0], j), 0, &c)) api->raise(who, "ArgumentError");
+    if (!api->is_array(argv[1]) || api->array_size(argv[1]) != n) api->raise(who, "ArgumentError");
+    if (!api->is_array(argv[2]) || api->array_size(argv[2]) != n) api->raise(who, "ArgumentError");
+    size_t classes = outs == 1 ? 2 : outs;
+    for (size_t i = 0; i < n; i++) {
+        ClayPluginValue yv = api->array_get(argv[1], i);
+        if (!api->is_int(yv) || api->to_int(yv) < 0 || (size_t)api->to_int(yv) >= classes) api->raise(who, "ArgumentError");
+        if (!to_cell(api->array_get(argv[2], i), 0, &c)) api->raise(who, "ArgumentError");
+    }
+    L->outs = outs;
+    L->w = w;
+    L->np = outs * w;
+    L->theta = (float *)malloc(L->np * sizeof(float));
+    L->s = (float *)malloc(n * sizeof(float));
+    L->y = (int64_t *)malloc(n * sizeof(int64_t));
+    if (!L->theta || !L->s || !L->y) {
+        logit_free(L);
+        api->raise("learn-native: out of memory", "RuntimeError");
+        return 0;
+    }
+    for (size_t j = 0; j < L->np; j++) {
+        to_cell(api->array_get(argv[0], j), 0, &c);
+        L->theta[j] = cell_float(&c);
+    }
+    for (size_t i = 0; i < n; i++) {
+        L->y[i] = (int64_t)api->to_int(api->array_get(argv[1], i));
+        to_cell(api->array_get(argv[2], i), 0, &c);
+        L->s[i] = cell_float(&c);
+    }
+    return 1;
+}
+
+/* output o's score for row r: z = 0, then z + theta * value, intercept last */
+static float logit_score(const Logit *L, size_t o, const Cell *r) {
+    const float *t = L->theta + o * L->w;
+    float z = 0.0f;
+    for (size_t j = 0; j < L->w; j++) z = z + t[j] * cell_float(&r[j]);
+    return z;
+}
+
+/* learn's _probs for more than one output: the softmax, from the largest */
+static void logit_softmax(const float *z, size_t outs, float *p) {
+    float m = z[0];
+    for (size_t o = 0; o < outs; o++) if (z[o] > m) m = z[o];
+    float total = 0.0f;
+    for (size_t o = 0; o < outs; o++) {
+        p[o] = expf(z[o] - m);
+        total = total + p[o];
+    }
+    for (size_t o = 0; o < outs; o++) p[o] = p[o] / total;
+}
+
+/* m logisticLoss(theta, y, s, outs) -> the sum over the rows of s times
+ * each row's log loss (learn's LearnLogistic _objective, before / n) */
+static ClayPluginValue matrix_logistic_loss(ClayPluginObject self, int argc, ClayPluginValue *argv) {
+    Matrix *m = matrix_of(self);
+    if (!m) return CLAY_NIL;
+    Logit L;
+    if (!logit_args(m, argc, argv, "LearnNativeMatrix logisticLoss: expected (theta, y, weights, outputs) fitting the rows", &L)) return CLAY_NIL;
+    float *z = (float *)malloc(L.outs * sizeof(float));
+    if (!z) {
+        logit_free(&L);
+        api->raise("learn-native: out of memory", "RuntimeError");
+        return CLAY_NIL;
+    }
+    float loss = 0.0f;
+    for (size_t i = 0; i < m->rows; i++) {
+        const Cell *r = m->cells + i * L.w;
+        if (L.outs == 1) {
+            float zz = logit_score(&L, 0, r);
+            /* log(1 + exp(-|z|)) + max(z, 0) - y z */
+            float l = log1p_clay(expf(-fabsf(zz))) + (zz > 0.0f ? zz : 0.0f);
+            if (L.y[i] == 1) l = l - zz;
+            loss = loss + L.s[i] * l;
+        } else {
+            for (size_t o = 0; o < L.outs; o++) z[o] = logit_score(&L, o, r);
+            size_t top = 0;
+            for (size_t q = 1; q < L.outs; q++) if (z[q] > z[top]) top = q;
+            float mx = z[top];
+            float rest = 0.0f;
+            for (size_t q = 0; q < L.outs; q++) if (q != top) rest = rest + expf(z[q] - mx);
+            loss = loss + L.s[i] * (mx + log1p_clay(rest) - z[L.y[i]]);
+        }
+    }
+    free(z);
+    logit_free(&L);
+    return api->make_float(loss);
+}
+
+/* m logisticSums(theta, y, s, outs) -> [gradient, Hessian]: the sums over
+ * the rows of learn's LearnLogistic _sumsBinary or _sumsSoftmax, the
+ * Hessian's upper triangle only (the rest 0), before learn divides by n,
+ * mirrors it and adds the penalty */
+static ClayPluginValue matrix_logistic_sums(ClayPluginObject self, int argc, ClayPluginValue *argv) {
+    Matrix *m = matrix_of(self);
+    if (!m) return CLAY_NIL;
+    Logit L;
+    if (!logit_args(m, argc, argv, "LearnNativeMatrix logisticSums: expected (theta, y, weights, outputs) fitting the rows", &L)) return CLAY_NIL;
+    size_t np = L.np, w = L.w, outs = L.outs;
+    float *g = (float *)calloc(np, sizeof(float));
+    float *h = (float *)calloc(np * np, sizeof(float));
+    float *z = (float *)malloc(outs * sizeof(float));
+    float *p = (float *)malloc(outs * sizeof(float));
+    if (!g || !h || !z || !p) {
+        free(g); free(h); free(z); free(p);
+        logit_free(&L);
+        api->raise("learn-native: out of memory", "RuntimeError");
+        return CLAY_NIL;
+    }
+    for (size_t i = 0; i < m->rows; i++) {
+        const Cell *r = m->cells + i * w;
+        float si = L.s[i];
+        if (outs == 1) {
+            float pp = sigmoid_clay(logit_score(&L, 0, r));
+            float res = si * (pp - (float)L.y[i]);
+            float c = si * pp * (1.0f - pp);
+            for (size_t j = 0; j < w; j++) {
+                float rj = cell_float(&r[j]);
+                g[j] = g[j] + res * rj;
+                float cj = c * rj;
+                float *row = h + j * np;
+                for (size_t q = j; q < w; q++) row[q] = row[q] + cj * cell_float(&r[q]);
+            }
+        } else {
+            for (size_t o = 0; o < outs; o++) z[o] = logit_score(&L, o, r);
+            logit_softmax(z, outs, p);
+            for (size_t a = 0; a < outs; a++) {
+                float pa = p[a];
+                float res = si * (pa - (L.y[i] == (int64_t)a ? 1.0f : 0.0f));
+                size_t base = a * w;
+                for (size_t j = 0; j < w; j++) g[base + j] = g[base + j] + res * cell_float(&r[j]);
+                for (size_t b = a; b < outs; b++) {
+                    float c = si * pa * ((a == b ? 1.0f : 0.0f) - p[b]);
+                    size_t bb = b * w;
+                    for (size_t j = 0; j < w; j++) {
+                        float *row = h + (base + j) * np;
+                        float cj = c * cell_float(&r[j]);
+                        for (size_t q = (a == b ? j : 0); q < w; q++)
+                            row[bb + q] = row[bb + q] + cj * cell_float(&r[q]);
+                    }
+                }
+            }
+        }
+    }
+    ClayPluginValue gv = api->array_new();
+    for (size_t j = 0; j < np; j++) api->array_push(gv, api->make_float(g[j]));
+    ClayPluginValue hv = api->array_new();
+    for (size_t a = 0; a < np; a++) {
+        ClayPluginValue row = api->array_new();
+        for (size_t q = 0; q < np; q++) api->array_push(row, api->make_float(h[a * np + q]));
+        api->array_push(hv, row);
+        api->release(row);
+    }
+    free(g); free(h); free(z); free(p);
+    logit_free(&L);
+    ClayPluginValue out = api->array_new();
+    api->array_push(out, gv);
+    api->array_push(out, hv);
+    api->release(gv);
+    api->release(hv);
+    return out;
+}
+
 static ClayPluginMethod methods[] = {
-    { "create",      matrix_create },
-    { "rows",        matrix_rows },
-    { "cols",        matrix_cols },
-    { "nearest",     matrix_nearest },
-    { "distancesTo", matrix_distances_to },
+    { "create",        matrix_create },
+    { "rows",          matrix_rows },
+    { "cols",          matrix_cols },
+    { "nearest",       matrix_nearest },
+    { "distancesTo",   matrix_distances_to },
+    { "logisticLoss",  matrix_logistic_loss },
+    { "logisticSums",  matrix_logistic_sums },
     { NULL, NULL }
 };
 
