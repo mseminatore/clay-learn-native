@@ -1,6 +1,6 @@
 /* learn_native.c -- the C kernel of the learn-native brick: the distance work
- * of the learn brick's k-nearest neighbours and k-NN imputer, and the sums
- * over the rows of its logistic regression.
+ * of the learn brick's k-nearest neighbours, k-NN imputer, k-means and
+ * silhouette score, and the sums over the rows of its logistic regression.
  *
  * It registers one prototype, LearnNativeMatrix: a table of rows held in C,
  * made from an Array of rows once (at fit) and searched many times.
@@ -10,6 +10,9 @@
  *   m distancesTo(row)                       each row's nan-euclidean distance, or nil
  *   m logisticLoss(theta, y, s, outs)        the weighted log loss, summed over the rows
  *   m logisticSums(theta, y, s, outs)        [gradient, Hessian (upper triangle)] of it
+ *   m kmeansStep(centers)                    [labels, distances, inertia, sums, counts]
+ *   m kmeansNearer(row, closest)             [each row's (nearer) squared distance, their sum]
+ *   m silhouetteSums(clusters, k)            each row's summed distances to each cluster
  *
  * The results are exactly what learn's Clay code computes, so a program gives
  * the same answers with this brick and without it. That means doing each step
@@ -474,6 +477,180 @@ static ClayPluginValue matrix_logistic_sums(ClayPluginObject self, int argc, Cla
     return out;
 }
 
+/* ---- k-means and the silhouette: learn's LearnKMeans and LearnMetrics,
+ * step for step (the rows are Floats there; Integers are as term takes them) */
+
+/* Raises unless v is an Array of k >= 1 rows of d numbers; returns k */
+static size_t rows_arg(ClayPluginValue v, size_t d, const char *who) {
+    if (!api->is_array(v) || api->array_size(v) == 0) api->raise(who, "ArgumentError");
+    size_t k = api->array_size(v);
+    for (size_t c = 0; c < k; c++) check_row(api->array_get(v, c), d, 0, who);
+    return k;
+}
+
+/* The squared distance from row r to q: 0, plus each column's term, in order */
+static float sq_dist(const Cell *r, const Cell *q, size_t d) {
+    float v = 0.0f;
+    for (size_t j = 0; j < d; j++) v = v + term(&r[j], &q[j], 0);
+    return v;
+}
+
+/* m kmeansStep(centers) -> [labels, distances, inertia, sums, counts]: each
+ * row's nearest center (the first, on a tie) and its squared distance to it,
+ * their sum, and each cluster's sum of its rows and number of them (learn's
+ * LearnKMeans _step) */
+static ClayPluginValue matrix_kmeans_step(ClayPluginObject self, int argc, ClayPluginValue *argv) {
+    Matrix *m = matrix_of(self);
+    if (!m) return CLAY_NIL;
+    size_t d = m->cols, n = m->rows;
+    const char *who = "LearnNativeMatrix kmeansStep: expected the centers, rows of as many numbers as the matrix's";
+    if (argc < 1) {
+        api->raise(who, "ArgumentError");
+        return CLAY_NIL;
+    }
+    size_t k = rows_arg(argv[0], d, who);
+    Cell *ctr = (Cell *)malloc(k * d * sizeof(Cell));
+    float *sums = (float *)calloc(k * d, sizeof(float));
+    intptr_t *counts = (intptr_t *)calloc(k, sizeof(intptr_t));
+    if (!ctr || !sums || !counts) {
+        free(ctr); free(sums); free(counts);
+        api->raise("learn-native: out of memory", "RuntimeError");
+        return CLAY_NIL;
+    }
+    for (size_t c = 0; c < k; c++) fill_row(api->array_get(argv[0], c), d, ctr + c * d);
+
+    ClayPluginValue labels = api->array_new();
+    ClayPluginValue dist = api->array_new();
+    float total = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        const Cell *r = m->cells + i * d;
+        size_t best = 0;
+        float bd = sq_dist(r, ctr, d);
+        for (size_t c = 1; c < k; c++) {
+            float v = sq_dist(r, ctr + c * d, d);
+            if (v < bd) { bd = v; best = c; }
+        }
+        api->array_push(labels, api->make_int((intptr_t)best));
+        api->array_push(dist, api->make_float(bd));
+        total = total + bd;
+        float *s = sums + best * d;
+        for (size_t j = 0; j < d; j++) s[j] = s[j] + cell_float(&r[j]);
+        counts[best]++;
+    }
+    ClayPluginValue sv = api->array_new();
+    ClayPluginValue cv = api->array_new();
+    for (size_t c = 0; c < k; c++) {
+        ClayPluginValue row = api->array_new();
+        for (size_t j = 0; j < d; j++) api->array_push(row, api->make_float(sums[c * d + j]));
+        api->array_push(sv, row);
+        api->release(row);
+        api->array_push(cv, api->make_int(counts[c]));
+    }
+    free(ctr); free(sums); free(counts);
+    ClayPluginValue out = api->array_new();
+    ClayPluginValue parts[5] = { labels, dist, api->make_float(total), sv, cv };
+    for (int p = 0; p < 5; p++) {
+        api->array_push(out, parts[p]);
+        api->release(parts[p]);
+    }
+    return out;
+}
+
+/* m kmeansNearer(row, closest) -> [distances, sum]: each row's squared
+ * distance to row, or closest's value for it when that is no larger
+ * (closest nil: none), and their sum (learn's LearnKMeans _nearer) */
+static ClayPluginValue matrix_kmeans_nearer(ClayPluginObject self, int argc, ClayPluginValue *argv) {
+    Matrix *m = matrix_of(self);
+    if (!m) return CLAY_NIL;
+    size_t d = m->cols, n = m->rows;
+    const char *who = "LearnNativeMatrix kmeansNearer: expected (row, closest): a row like the matrix's, and nil or a number for each row";
+    if (argc < 1) {
+        api->raise(who, "ArgumentError");
+        return CLAY_NIL;
+    }
+    check_row(argv[0], d, 0, who);
+    int have = argc > 1 && !api->is_nil(argv[1]);
+    Cell c;
+    if (have) {
+        if (!api->is_array(argv[1]) || api->array_size(argv[1]) != n) api->raise(who, "ArgumentError");
+        for (size_t i = 0; i < n; i++)
+            if (!to_cell(api->array_get(argv[1], i), 0, &c)) api->raise(who, "ArgumentError");
+    }
+    Cell *q = (Cell *)malloc(d * sizeof(Cell));
+    if (!q) {
+        api->raise("learn-native: out of memory", "RuntimeError");
+        return CLAY_NIL;
+    }
+    fill_row(argv[0], d, q);
+    ClayPluginValue dist = api->array_new();
+    float sum = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        float v = sq_dist(m->cells + i * d, q, d);
+        if (have) {
+            to_cell(api->array_get(argv[1], i), 0, &c);
+            float was = cell_float(&c);
+            if (was <= v) v = was;
+        }
+        api->array_push(dist, api->make_float(v));
+        sum = sum + v;
+    }
+    free(q);
+    ClayPluginValue out = api->array_new();
+    api->array_push(out, dist);
+    api->release(dist);
+    api->array_push(out, api->make_float(sum));
+    return out;
+}
+
+/* m silhouetteSums(clusters, k) -> for each row, k sums: of its euclidean
+ * distances to the rows of each cluster (clusters: each row's index, 0 to
+ * k - 1). Each pair once, in learn's order: row i, then each later row j,
+ * adding to i's sum for j's cluster and to j's for i's (learn's
+ * LearnMetrics _silhouetteSums) */
+static ClayPluginValue matrix_silhouette_sums(ClayPluginObject self, int argc, ClayPluginValue *argv) {
+    Matrix *m = matrix_of(self);
+    if (!m) return CLAY_NIL;
+    size_t d = m->cols, n = m->rows;
+    const char *who = "LearnNativeMatrix silhouetteSums: expected (clusters, k): a cluster from 0 to k - 1 for each row";
+    if (argc < 2 || !api->is_int(argv[1]) || api->to_int(argv[1]) < 1 ||
+        !api->is_array(argv[0]) || api->array_size(argv[0]) != n) {
+        api->raise(who, "ArgumentError");
+        return CLAY_NIL;
+    }
+    size_t k = (size_t)api->to_int(argv[1]);
+    for (size_t i = 0; i < n; i++) {
+        ClayPluginValue v = api->array_get(argv[0], i);
+        if (!api->is_int(v) || api->to_int(v) < 0 || (size_t)api->to_int(v) >= k) api->raise(who, "ArgumentError");
+    }
+    size_t *cl = (size_t *)malloc(n * sizeof(size_t));
+    float *sums = (float *)calloc(n * k, sizeof(float));
+    if (!cl || !sums) {
+        free(cl); free(sums);
+        api->raise("learn-native: out of memory", "RuntimeError");
+        return CLAY_NIL;
+    }
+    for (size_t i = 0; i < n; i++) cl[i] = (size_t)api->to_int(api->array_get(argv[0], i));
+    for (size_t i = 0; i < n; i++) {
+        const Cell *ri = m->cells + i * d;
+        float *si = sums + i * k;
+        for (size_t j = i + 1; j < n; j++) {
+            float dist = sqrtf(sq_dist(ri, m->cells + j * d, d));
+            si[cl[j]] = si[cl[j]] + dist;
+            float *sj = sums + j * k;
+            sj[cl[i]] = sj[cl[i]] + dist;
+        }
+    }
+    ClayPluginValue out = api->array_new();
+    for (size_t i = 0; i < n; i++) {
+        ClayPluginValue row = api->array_new();
+        for (size_t c = 0; c < k; c++) api->array_push(row, api->make_float(sums[i * k + c]));
+        api->array_push(out, row);
+        api->release(row);
+    }
+    free(cl); free(sums);
+    return out;
+}
+
 static ClayPluginMethod methods[] = {
     { "create",        matrix_create },
     { "rows",          matrix_rows },
@@ -482,6 +659,9 @@ static ClayPluginMethod methods[] = {
     { "distancesTo",   matrix_distances_to },
     { "logisticLoss",  matrix_logistic_loss },
     { "logisticSums",  matrix_logistic_sums },
+    { "kmeansStep",    matrix_kmeans_step },
+    { "kmeansNearer",  matrix_kmeans_nearer },
+    { "silhouetteSums", matrix_silhouette_sums },
     { NULL, NULL }
 };
 

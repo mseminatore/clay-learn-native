@@ -4,8 +4,8 @@
 //
 // The kernel must give exactly what learn's Clay code gives, so these tests
 // compare it with a Clay version of the same steps (Ref, below: a copy of
-// learn's LearnKnn _nearest, LearnKnnImputer distances, and LearnLogistic's
-// sums and loss), on rows of Integers, Floats and both, and expect
+// learn's LearnKnn _nearest, LearnKnnImputer distances, LearnLogistic's
+// sums and loss, and LearnKMeans' and the silhouette's steps), on rows of Integers, Floats and both, and expect
 // equality, not closeness.
 import("learn-native")
 import("stdlib/test")
@@ -163,6 +163,76 @@ LogRef = Object clone {
     }
 }
 
+// learn's LearnKMeans _step and _nearer, and LearnMetrics _silhouetteSums
+KRef = Object clone {
+    sq(a, b) {
+        v = 0.0
+        a size times { |j|
+            t = (a at(j)) - (b at(j))
+            v = v + t * t
+        }
+        v
+    }
+
+    step(xs, centers) {
+        k = centers size
+        d = (xs at(0)) size
+        labels = []
+        dist = []
+        total = 0.0
+        sums = (1..k) map { |c| (1..d) map { |j| 0.0 } }
+        counts = (1..k) map { |c| 0 }
+        xs each { |row|
+            best = 0
+            bd = nil
+            k times { |c|
+                v = self sq(row, centers at(c))
+                ((bd == nil) || (v < bd)) ifTrue {
+                    bd = v
+                    best = c
+                }
+            }
+            labels append(best)
+            dist append(bd)
+            total = total + bd
+            s = sums at(best)
+            d times { |j| s setAt(j, (s at(j)) + (row at(j))) }
+            counts setAt(best, (counts at(best)) + 1)
+        }
+        [labels, dist, total, sums, counts]
+    }
+
+    nearer(xs, row, closest) {
+        out = []
+        sum = 0.0
+        xs size times { |i|
+            v = self sq(xs at(i), row)
+            m = v
+            ((closest != nil) && ((closest at(i)) <= v)) ifTrue { m = closest at(i) }
+            out append(m)
+            sum = sum + m
+        }
+        [out, sum]
+    }
+
+    silhouette(xs, c, nc) {
+        n = xs size
+        sums = (1..n) map { |i| (1..nc) map { |k| 0.0 } }
+        n times { |i|
+            j = i + 1
+            { j < n } whileTrue {
+                dist = Math sqrt(self sq(xs at(i), xs at(j)))
+                si = sums at(i)
+                si setAt(c at(j), (si at(c at(j))) + dist)
+                sj = sums at(j)
+                sj setAt(c at(i), (sj at(c at(i))) + dist)
+                j = j + 1
+            }
+        }
+        sums
+    }
+}
+
 // a small seeded generator (Park-Miller), so the data repeat
 Gen = Object clone {
     state = 7
@@ -263,6 +333,46 @@ Test describe("logistic regression") {
         Test assertRaises({ m logisticLoss([0.0, 0.0], [1, 0], [1.0, "x"], 1) }, "ArgumentError")
         Test assertRaises({ m logisticSums([0.0, 0.0], [1, 0], [1.0, 1.0], 0) }, "ArgumentError")
         Test assertRaises({ m logisticSums([0.0, 0.0, 0.0, 0.0], [1, 3], [1.0, 1.0], 2) }, "ArgumentError")
+    }
+}
+
+Test describe("k-means and the silhouette") {
+    ["int", "float", "mixed"] each { |kind|
+        Test it("matches learn's steps on " + kind + " rows") {
+            xs = Gen rows(90, 4, kind, 0)
+            m = LearnNative matrix(xs)
+            [1, 3, 7] each { |k|
+                centers = Gen rows(k, 4, "float", 0)
+                Test assertEqual(m kmeansStep(centers), KRef step(xs, centers))
+                labels = (m kmeansStep(centers)) at(0)
+                (k > 1) ifTrue { Test assertEqual(m silhouetteSums(labels, k), KRef silhouette(xs, labels, k)) }
+            }
+            row = (Gen rows(1, 4, kind, 0)) at(0)
+            first = m kmeansNearer(row, nil)
+            Test assertEqual(first, KRef nearer(xs, row, nil))
+            row = (Gen rows(1, 4, kind, 0)) at(0)
+            Test assertEqual(m kmeansNearer(row, first at(0)), KRef nearer(xs, row, first at(0)))
+        }
+    }
+    Test it("puts a row between two centers in the first, and counts empty clusters as 0") {
+        m = LearnNative matrix([[0, 0], [2, 0], [1, 0]])
+        Test assertEqual(m kmeansStep([[0.0, 0.0], [2.0, 0.0], [9.0, 9.0]]),
+                         [[0, 1, 0], [0, 0, 1], 1, [[1, 0], [2, 0], [0, 0]], [2, 1, 0]])
+    }
+    Test it("sums each pair's distance once for each side") {
+        m = LearnNative matrix([[0, 0], [3, 4], [0, 1]])
+        Test assertEqual(m silhouetteSums([0, 1, 0], 2), [[1, 5], [4.2426405 + 5, 0], [1, 4.2426405]])
+    }
+    Test it("explains bad input") {
+        m = LearnNative matrix([[1, 2], [3, 4]])
+        Test assertRaises({ m kmeansStep([]) }, "ArgumentError")
+        Test assertRaises({ m kmeansStep([[1, 2, 3]]) }, "ArgumentError")
+        Test assertRaises({ m kmeansStep([[1, nil]]) }, "ArgumentError")
+        Test assertRaises({ m kmeansNearer([1], nil) }, "ArgumentError")
+        Test assertRaises({ m kmeansNearer([1, 2], [0.5]) }, "ArgumentError")
+        Test assertRaises({ m silhouetteSums([0, 2], 2) }, "ArgumentError")
+        Test assertRaises({ m silhouetteSums([0], 2) }, "ArgumentError")
+        Test assertRaises({ m silhouetteSums([0, 1], 0) }, "ArgumentError")
     }
 }
 

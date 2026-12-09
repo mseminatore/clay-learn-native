@@ -1,6 +1,6 @@
 // learn-native -- a C kernel for the learn brick's heavy loops: k-nearest-
-// neighbour search, the k-NN imputer's distances, and logistic regression's
-// sums over the rows.
+// neighbour search, the k-NN imputer's distances, logistic regression's sums
+// over the rows, k-means' steps and the silhouette score's distances.
 //
 // Usage: add it next to learn, and import it; learn uses it by itself.
 //   import("learn")
@@ -17,6 +17,7 @@
 //   m nearest([0, 0], 1, 0)        // [[0], [2.236068]]: indices and distances
 //   m distancesTo([1, nil])        // nan-euclidean distances, nil with nothing shared
 //   m logisticSums(theta, y, s, 1) // [gradient, Hessian] of the weighted log loss
+//   m kmeansStep(centers)          // [labels, distances, inertia, sums, counts]
 
 LearnNative = Object clone {
     matrix(rows) { LearnNativeMatrix create(rows) }

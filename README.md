@@ -1,10 +1,11 @@
 # learn-native
 
 A C kernel for the [learn](https://github.com/mseminatore/clay-learn) brick. With it imported,
-learn's k-nearest neighbours and k-NN imputer do their distance work in C, and its logistic
-regression the sums over the rows that each fitting step repeats: the same results, to the last
-bit, 5 to 25 times faster. learn works without it; this brick only makes it faster. Needs Clay
-0.3.18 or later, and for logistic regression learn 0.2.2 or later.
+learn's k-nearest neighbours, k-NN imputer, k-means and silhouette score do their distance work
+in C, and its logistic regression the sums over the rows that each fitting step repeats: the
+same results, to the last bit, 5 to 70 times faster. learn works without it; this brick only
+makes it faster. Needs Clay 0.3.18 or later; logistic regression uses it from learn 0.2.2, and
+k-means and the silhouette from learn 0.3.1.
 
 It is a native brick: its C is compiled with your C compiler the first time it is imported (and
 kept in `build/`), so it needs a C compiler on the machine. learn itself is plain Clay, which is
@@ -32,6 +33,10 @@ On a table the size of the Pima diabetes data (614 training rows, 8 columns), on
 | a 10-setting grid search, 5-fold, imputing and scaling in each fold | 23.4 s | 2.5 s |
 | logistic regression, fit 768 rows | 220 ms | 21 ms |
 | logistic regression, a 4-setting grid search, 5-fold, scaling in each fold | 3.1 s | 0.84 s |
+| k-means, 3 clusters, 768 rows | 186 ms | 15 ms |
+| k-means, 8 clusters, 10 starts | 6.9 s | 94 ms |
+| silhouette score of 768 rows | 1.2 s | 22 ms |
+| choosing k from 2 to 8 by the silhouette | 11 s | 0.28 s |
 
 The imputer gains less: only its distances are in C, and choosing each gap's neighbours stays in
 Clay. So do cross-validation and grid search: around each fit, checking the rows, scaling and
@@ -58,6 +63,9 @@ Floats and both, and expect equality.
 | `distancesTo(row)` | each row's distance to `row` over the columns both have, scaled up for the ones left out (scikit-learn's nan-euclidean), or nil when they share none; `row` may hold nils |
 | `logisticLoss(theta, y, weights, outputs)` | the sum over the rows of each row's weight times its log loss, for logistic regression's weights `theta` (each output's weights then its intercept, the rows ending in 1), class indices `y`, and `outputs` (1 for two classes, else one per class) |
 | `logisticSums(theta, y, weights, outputs)` | `[gradient, Hessian]` of that sum: the Hessian's upper triangle, the rest 0 |
+| `kmeansStep(centers)` | `[labels, distances, inertia, sums, counts]`: each row's nearest center (the first, on a tie) and its squared distance to it, their sum, and each cluster's sum of its rows and number of rows |
+| `kmeansNearer(row, closest)` | `[distances, sum]`: each row's squared distance to `row`, or its value in `closest` when that is no larger (`closest` nil: none), and their sum (k-means++'s step) |
+| `silhouetteSums(clusters, k)` | for each row, `k` sums of its distances to the rows of each cluster (`clusters`: each row's cluster, 0 to `k` − 1) |
 
 ```clay
 m = LearnNative matrix([[1, 2], [3, 4], [0, 0]])
